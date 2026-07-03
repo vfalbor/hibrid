@@ -36,7 +36,7 @@ def _strategies(data):
     hib_tok = sum(r["frontier"]["total_tokens"] for r in hard)
     hib_q = (sum(r["local"]["score"] for r in triv) + sum(r["frontier"]["score"] for r in hard)) / n
     loc_q = sum(r["local"]["score"] for r in rows) / n
-    return {"n": n, "base": (base_tok, base_q), "hibrid": (hib_tok, round(hib_q, 3)),
+    return {"n": n, "base": (base_tok, round(base_q, 3)), "hibrid": (hib_tok, round(hib_q, 3)),
             "local": (0, round(loc_q, 3))}
 
 
@@ -52,7 +52,7 @@ def fig_tokens(data):
     ax.set_title(f"Paid tokens: hibrid saves {saved}% on this one-shot mix (n={st['n']})")
     for b, v in zip(bars, vals):
         ax.text(b.get_x() + b.get_width() / 2, v, f"{v:,}", ha="center", va="bottom")
-    fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_tokens.png")); plt.close(fig)
+    fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_tokens.png"), bbox_inches="tight"); plt.close(fig)
 
 
 def fig_quality(s):
@@ -70,7 +70,7 @@ def fig_quality(s):
     ax.set_ylabel("blind judge score (0–1)"); ax.set_ylim(0, 1.05)
     ax.set_title(f"Quality retained: {s['quality']['quality_retained_pct']}% "
                  f"(local {s['quality']['mean_local']} vs frontier {s['quality']['mean_frontier']})")
-    ax.legend(); fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_quality.png")); plt.close(fig)
+    ax.legend(); fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_quality.png"), bbox_inches="tight"); plt.close(fig)
 
 
 def fig_pareto(data):
@@ -92,7 +92,7 @@ def fig_pareto(data):
     ax.set_title(f"hibrid keeps {kept}% of frontier quality below the all-paid cost (n={st['n']})")
     ax.set_ylim(min(ys) - 0.08, 1.0)
     ax.set_xlim(-max(max(xs) * 0.12, 200), max(xs) * 1.3)
-    fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_pareto.png")); plt.close(fig)
+    fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_pareto.png"), bbox_inches="tight"); plt.close(fig)
 
 
 def fig_competitors(comp):
@@ -109,7 +109,7 @@ def fig_competitors(comp):
         ax.text(v, i, f" {v}%", va="center")
     ax.set_xlabel("reported cost / token saving (%) — authors' own conditions, not comparable")
     ax.set_title("Reported savings across routers (literature)")
-    fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_competitors.png")); plt.close(fig)
+    fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_competitors.png"), bbox_inches="tight"); plt.close(fig)
 
 
 def main():

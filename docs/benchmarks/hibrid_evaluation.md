@@ -105,7 +105,7 @@ Section 1. All 16 frontier rows in `eval_results.json` carry `tier=paid_strong`,
 `model=claude-opus-4-8`.
 
 **Workload.** A 16-prompt battery balanced across axes (3 general / 3 writing / 3 code /
-4 reasoning / 3 multilingual) and difficulty (8 trivial / 8 hard), fixed in `eval_prompts.json` so
+4 reasoning / 3 multilingual) and difficulty (9 trivial / 7 hard), fixed in `eval_prompts.json` so
 the harness and this paper share one workload.
 
 **Hardware & models.** The live node is the worst case we operate: **8 GB RAM, no GPU**, local
@@ -180,7 +180,7 @@ split, not by the small model alone.
 
 ### RQ2 — Token efficiency
 
-Over the judged workload, ALL-FRONTIER spent **9,487 paid tokens** and ALL-LOCAL spent **0**. The
+Over the judged workload, ALL-FRONTIER spent **9,487 paid tokens** and ALL-LOCAL spent **0**. (The raw file's top-level summary reports 9,645 tokens/2.6% saved — that is the live engine's own routing over all 16 rows; the numbers here are the judged-15 difficulty-aware policy. Both derive from the same per-row data.) The
 difficulty-aware policy spends **8,401 (−11.4%)** because it still sends the 7 hard tasks — which
 dominate token volume — to the paid tier (Figure 1). Savings on a one-shot mix like this are
 therefore modest by construction; they grow with the share of cheap, repetitive calls. In a prior

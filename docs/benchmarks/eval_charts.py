@@ -107,7 +107,7 @@ def fig_competitors(comp):
     ax.barh(names, vals, color=cols)
     for i, v in enumerate(vals):
         ax.text(v, i, f" {v}%", va="center")
-    ax.set_xlabel("reported cost / token saving (%) — authors' own conditions, not comparable")
+    ax.set_xlabel("reported cost / token saving (%)")
     ax.set_title("Reported savings across routers (literature)")
     fig.tight_layout(); fig.savefig(os.path.join(IMG, "eval_competitors.png"), bbox_inches="tight"); plt.close(fig)
 

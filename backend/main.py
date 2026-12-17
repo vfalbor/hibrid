@@ -9,14 +9,17 @@ Flujo de una petición:
 """
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
+from . import aliases as aliases_mod
 from . import backends as backends_mod
 from . import classifier, db, dialects, profiles, providers, router
 from .confidence import PlattCalibrator, raw_confidence
@@ -31,13 +34,17 @@ STATE: dict = {}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
-    STATE["node"] = await build_node_profile(use_cache=True, benchmark=True)
+    STATE["aliases"] = aliases_mod.load()
+    bench = os.getenv("HIBRID_BENCHMARK", "true").lower() == "true"
+    STATE["node"] = await build_node_profile(use_cache=True, benchmark=bench)
     STATE["calibrator"] = PlattCalibrator.load(settings.cache_path + ".platt")
     n: NodeProfile = STATE["node"]
     print(f"[hibrid] máquina={n.hardware.machine_class} "
           f"max_local≈{n.hardware.max_local_params_b}B "
           f"local_default={n.local_default} tok_s={n.tok_s} "
           f"cloud={n.cloud_models}")
+    print(f"[hibrid] alias={sorted(STATE['aliases'].aliases)} "
+          f"ollama={STATE['aliases'].ollama}")
     yield
     STATE["calibrator"].save(settings.cache_path + ".platt")
 
@@ -80,13 +87,43 @@ async def node_refresh():
     return STATE["node"].to_dict()
 
 
+def _aliases() -> aliases_mod.AliasTable:
+    if "aliases" not in STATE:
+        STATE["aliases"] = aliases_mod.load()
+    return STATE["aliases"]
+
+
 @app.get("/v1/models")
-async def list_models():
-    n: NodeProfile = STATE["node"]
-    data = [{"id": "hibrid-auto", "object": "model", "owned_by": "hibrid"}]
-    data += [{"id": m, "object": "model", "owned_by": "local"} for m in n.local_models]
-    data += [{"id": m, "object": "model", "owned_by": "cloud"} for m in n.cloud_models]
+async def list_models(all: bool = False):
+    """Lista los ALIAS de tarea (lo que las apps deben pedir). ?all=true añade además
+    los modelos concretos locales y de nube que ve el router clásico."""
+    table = _aliases()
+    data = [{"id": a.name, "object": "model", "owned_by": "hibrid",
+             "hibrid": {"model": a.model, "kind": a.kind, "route": a.route}}
+            for a in table.aliases.values()]
+    if "auto" not in table.aliases:
+        data.append({"id": "auto", "object": "model", "owned_by": "hibrid"})
+    if all and "node" in STATE:
+        n: NodeProfile = STATE["node"]
+        data += [{"id": m, "object": "model", "owned_by": "local"} for m in n.local_models]
+        data += [{"id": m, "object": "model", "owned_by": "cloud"} for m in n.cloud_models]
     return {"object": "list", "data": data}
+
+
+@app.get("/v1/aliases")
+async def list_aliases():
+    t = _aliases()
+    return {"path": t.path, "ollama": t.ollama,
+            "aliases": [a.to_dict() for a in t.aliases.values()]}
+
+
+@app.post("/v1/aliases/reload")
+async def reload_aliases():
+    try:
+        STATE["aliases"] = aliases_mod.load()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"alias.yaml inválido: {e}")
+    return await list_aliases()
 
 
 @app.get("/v1/metrics")
@@ -179,7 +216,9 @@ async def _route_and_run(messages: list[ChatMessage], opts, temperature: float,
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
 
-    raw_messages = [{"role": m.role, "content": m.content} for m in messages]
+    # La ruta clásica trabaja con texto (los backends CLI no aceptan partes multimodales);
+    # imágenes/tools completos van por los alias (passthrough).
+    raw_messages = [{"role": m.role, "content": m.text} for m in messages]
     allow_cloud = opts.allow_cloud if opts else True
 
     t0 = time.perf_counter()
@@ -237,11 +276,121 @@ async def _route_and_run(messages: list[ChatMessage], opts, temperature: float,
     return result, decision, confidence, escalated
 
 
-@app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
-async def chat_completions(req: ChatCompletionRequest):
-    """Dialecto OpenAI (aider, Copilot-like, Gemini en modo OpenAI)."""
+def _passthrough_alias(model: str | None, kind: str) -> aliases_mod.Alias | None:
+    """Alias de passthrough para `model`, o None si hay que ir por la ruta clásica."""
+    a = _aliases().get(model)
+    if a is None or a.is_auto:
+        return None
+    if a.kind != kind:
+        raise HTTPException(status_code=400, detail=(
+            f"el alias '{a.name}' es de tipo {a.kind}; no sirve en el endpoint {kind}"))
+    return a
+
+
+async def _proxy(alias: aliases_mod.Alias, body: dict, kind: str):
+    """Reenvía a Ollama y adapta la respuesta (JSON o SSE) + log + cabeceras."""
+    table = _aliases()
+    try:
+        res = await aliases_mod.forward(table, alias, body, kind)
+    except aliases_mod.UpstreamError as e:
+        if (kind == "chat" and aliases_mod.AUTO in alias.fallback
+                and not body.get("stream")):
+            return await _classic_chat(body, note=f"alias {alias.name}: {e} → auto")
+        db.log_alias(alias.name, e.model, latency_s=0.0, kind="alias_error")
+        return JSONResponse(status_code=e.status if e.status >= 400 else 502,
+                            content=e.body if isinstance(e.body, dict) else {"error": e.body},
+                            headers={"X-Hibrid-Alias": alias.name})
+    headers = {"X-Hibrid-Alias": alias.name, "X-Hibrid-Model": res.model}
+    if len(res.attempts) > 1:
+        headers["X-Hibrid-Fallback"] = ",".join(res.attempts)
+    if res.stream is not None:
+        db.log_alias(alias.name, res.model, latency_s=res.latency_s)
+        return StreamingResponse(res.stream, media_type="text/event-stream",
+                                 headers={**headers, "Cache-Control": "no-cache"})
+    u = res.usage
+    db.log_alias(alias.name, res.model, latency_s=res.latency_s,
+                 prompt_tokens=u.get("prompt_tokens", 0) or 0,
+                 completion_tokens=u.get("completion_tokens", 0) or 0)
+    return JSONResponse(content=res.json, headers=headers)
+
+
+async def _read_json(req: Request) -> dict:
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="cuerpo JSON inválido")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="se esperaba un objeto JSON")
+    return body
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    """Dialecto OpenAI. Si `model` es un alias de tarea (≠ auto) se hace passthrough a
+    Ollama (stream, tools, imágenes, response_format). Si es 'auto', 'hibrid-auto' o
+    cualquier otro nombre, decide la ruta clásica (clasificar + cascada a nube)."""
+    body = await _read_json(request)
+    alias = _passthrough_alias(body.get("model"), "chat")
+    if alias is not None:
+        return await _proxy(alias, body, "chat")
+    return await _classic_chat(body)
+
+
+@app.post("/v1/completions")
+async def completions(request: Request):
+    """Autocompletado (FIM/texto plano) — p.ej. model=autocompletar desde Continue."""
+    body = await _read_json(request)
+    alias = _passthrough_alias(body.get("model"), "completions")
+    if alias is None:                           # nombre concreto: proxy sin traducir
+        alias = aliases_mod.Alias(name=str(body.get("model") or ""), kind="completions",
+                                  model=body.get("model"))
+        if not alias.model:
+            raise HTTPException(status_code=400, detail="falta 'model'")
+    return await _proxy(alias, body, "completions")
+
+
+@app.post("/v1/embeddings")
+async def embeddings(request: Request):
+    body = await _read_json(request)
+    alias = _passthrough_alias(body.get("model"), "embeddings")
+    if alias is None:
+        alias = aliases_mod.Alias(name=str(body.get("model") or ""), kind="embeddings",
+                                  model=body.get("model"))
+        if not alias.model:
+            raise HTTPException(status_code=400, detail="falta 'model'")
+    return await _proxy(alias, body, "embeddings")
+
+
+async def _classic_chat(body: dict, note: str = ""):
+    try:
+        req = ChatCompletionRequest(**body)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail=e.errors(include_url=False))
+    if req.stream:
+        # La ruta clásica no genera en streaming: emite la respuesta entera como SSE.
+        resp = await _classic_response(req, note)
+        return StreamingResponse(_as_sse(resp), media_type="text/event-stream")
+    return await _classic_response(req, note)
+
+
+def _as_sse(resp: ChatCompletionResponse):
+    import json as _json
+
+    async def gen():
+        base = {"id": resp.id, "object": "chat.completion.chunk",
+                "created": resp.created, "model": resp.model}
+        text = resp.choices[0].message.text
+        yield f"data: {_json.dumps({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': text}, 'finish_reason': None}]})}\n\n"
+        yield f"data: {_json.dumps({**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})}\n\n"
+        yield "data: [DONE]\n\n"
+    return gen()
+
+
+async def _classic_response(req: ChatCompletionRequest, note: str = "") -> ChatCompletionResponse:
     result, decision, _conf, _esc = await _route_and_run(
         req.messages, req.hibrid, req.temperature, req.max_tokens)
+    if note:
+        decision.reason = note + " | " + decision.reason
     return ChatCompletionResponse(
         id=f"hibrid-{uuid.uuid4().hex[:12]}",
         created=int(time.time()),

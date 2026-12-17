@@ -94,7 +94,7 @@ def _estimate_tokens(text: str) -> int:
 
 
 def classify(messages: list[ChatMessage]) -> TaskFeatures:
-    text = "\n".join(m.content for m in messages)
+    text = "\n".join(m.text for m in messages)
     n_chars = len(text)
     n_tokens = _estimate_tokens(text)
 

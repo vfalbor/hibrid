@@ -3,17 +3,43 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ----------------------- API OpenAI-compatible -----------------------
 
+def content_text(content: Any) -> str:
+    """Texto plano de un `content` OpenAI (str o lista de partes text/image_url)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") in ("text", "input_text"):
+                out.append(str(p.get("text", "")))
+            elif isinstance(p, str):
+                out.append(p)
+        return "\n".join(out)
+    return str(content)
+
+
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant", "tool"]
-    content: str
+    # Tolerante: acepta tool_calls, name, tool_call_id, images... (extra=allow) y
+    # content como str, lista de partes (texto + imágenes) o null (mensajes con tools).
+    model_config = ConfigDict(extra="allow")
+    role: Literal["system", "user", "assistant", "tool", "developer", "function"]
+    content: Optional[str | list[Any]] = None
+
+    @property
+    def text(self) -> str:
+        return content_text(self.content)
 
 
 class ChatCompletionRequest(BaseModel):
+    # extra=allow: tools, response_format, top_p, stop, seed... no se rechazan.
+    model_config = ConfigDict(extra="allow")
     model: str = "hibrid-auto"
     messages: list[ChatMessage]
     temperature: float = 0.7

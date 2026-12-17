@@ -1,0 +1,66 @@
+# alias.yaml — router por TAREA.
+#
+# Las apps piden como `model` una tarea (alias); hibrid la traduce al modelo
+# concreto de Ollama y reenvía la petición tal cual (passthrough: stream SSE,
+# tools, imágenes, response_format/json_schema...).
+#
+# Cambiar de modelo = editar este fichero y reiniciar hibrid (o POST /v1/aliases/reload).
+# Ruta alternativa: variable HIBRID_ALIASES=/ruta/a/alias.yaml
+#
+# Campos por alias:
+#   model:       modelo de Ollama (nombre exacto de `ollama list`)
+#   kind:        chat (defecto) | completions | embeddings  -> endpoint /v1 al que se permite
+#   keep_alive:  cuánto queda cargado tras usarlo ("10m", "30m", "-1" = siempre)
+#   fallback:    lista de respaldos si el modelo falla o no existe; cada entrada es
+#                otro modelo de Ollama o "auto" (= lógica clásica de hibrid, puede ir a nube;
+#                solo en peticiones chat sin stream)
+#   params:      valores por defecto que se añaden al cuerpo si el cliente no los envía
+#   route: auto  -> no es passthrough: usa la lógica clásica (clasificar + escalar)
+#
+# NUNCA pongas claves de API aquí (este fichero está versionado).
+
+ollama: http://localhost:11434
+default_keep_alive: 10m
+
+aliases:
+  menu:
+    model: gemma4:26b
+    keep_alive: 10m
+    fallback: [qwen3.5:4b]
+  extraer:
+    model: qwen3.5:4b
+    keep_alive: 30m
+    params: {temperature: 0}
+  clasificar:
+    model: qwen3.5:4b
+    keep_alive: 30m
+    params: {temperature: 0}
+  resumir:
+    model: qwen3.5:4b
+    keep_alive: 30m
+  informe:
+    model: gpt-oss:20b
+    keep_alive: 10m
+    fallback: [qwen3.5:4b]
+  codigo:
+    model: gpt-oss:20b
+    keep_alive: 10m
+  autocompletar:
+    model: qwen2.5-coder:1.5b-base
+    kind: completions
+    keep_alive: 30m
+  vision:
+    model: qwen3.5:4b
+    keep_alive: 30m
+  ocr:
+    model: glm-ocr
+    keep_alive: 30m
+  embed:
+    model: qwen3-embedding:0.6b
+    kind: embeddings
+    keep_alive: -1
+  traducir:
+    model: translategemma:4b
+    keep_alive: 30m
+  auto:
+    route: auto

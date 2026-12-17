@@ -13,47 +13,83 @@
 #   keep_alive:  cuánto queda cargado tras usarlo ("10m", "30m", "-1" = siempre)
 #   fallback:    lista de respaldos si el modelo falla o no existe; cada entrada es
 #                otro modelo de Ollama o "auto" (= lógica clásica de hibrid, puede ir a nube;
-#                solo en peticiones chat sin stream)
+#                solo en peticiones chat sin stream). OJO: los `params` del alias se
+#                aplican también al respaldo.
 #   params:      valores por defecto que se añaden al cuerpo si el cliente no los envía
 #   route: auto  -> no es passthrough: usa la lógica clásica (clasificar + escalar)
 #
 # NUNCA pongas claves de API aquí (este fichero está versionado).
+#
+# Elección de modelos (17-12-2026): ganador por tarea según
+# ~/Servidor/sistema/banco-llm/RESULTADOS.md (Mac mini M6, 24 GB).
+# - Razonamiento: qwen3.5/gemma4 razonan por defecto y se quedan sin tokens o tardan
+#   mucho -> reasoning_effort none. gpt-oss -> reasoning_effort low.
+# - qwen3.5:4b-mlx es el modelo FIJO (ollama-fijar.sh lo carga con keep_alive -1):
+#   sus alias usan keep_alive -1 para no rebajarle la caducidad a 30m en cada uso.
+# - Grandes (gemma4:26b 16 GB, gpt-oss:20b 13 GB): keep_alive 10m. No caben juntos en
+#   24 GB; Ollama expulsa uno al cargar el otro (comprobado), no se cargan a la vez.
 
 ollama: http://localhost:11434
 default_keep_alive: 10m
 
 aliases:
+  # --- modelo grande gemma4:26b (menú 10/10 JSON, 0,97; agenda F1 0,96) ---
   menu:
     model: gemma4:26b
     keep_alive: 10m
     fallback: [qwen3.5:4b-mlx]
-  # reasoning_effort: none desactiva el "pensamiento" de qwen3.5 (medido en el Mac:
-  # clasificar baja de ~1000 a ~20 tokens y acierta más). El cliente puede pedir otro.
-  extraer:
+    params: {reasoning_effort: none}
+  agenda:
+    model: gemma4:26b
+    keep_alive: 10m
+    fallback: [qwen3.5:4b-mlx]
+    params: {reasoning_effort: none}
+
+  # --- modelo fijo qwen3.5:4b-mlx (hn 0,92 en 1,4 s; clasificar 12/12 en 0,3 s) ---
+  hn:
     model: qwen3.5:4b-mlx
-    keep_alive: 30m
-    params: {temperature: 0, reasoning_effort: none}
+    keep_alive: -1
+    params: {reasoning_effort: none}
   clasificar:
     model: qwen3.5:4b-mlx
-    keep_alive: 30m
+    keep_alive: -1
+    params: {temperature: 0, reasoning_effort: none}
+  extraer:
+    model: qwen3.5:4b-mlx
+    keep_alive: -1
     params: {temperature: 0, reasoning_effort: none}
   resumir:
     model: qwen3.5:4b-mlx
-    keep_alive: 30m
+    keep_alive: -1
     params: {reasoning_effort: none}
+  vision:
+    model: qwen3.5:4b-mlx
+    keep_alive: -1
+    params: {reasoning_effort: none}
+
+  # --- código y revisión: gemma4:26b none (97 % tests en 4,6 s; revisión 0,94) ---
+  codigo:
+    model: gemma4:26b
+    keep_alive: 10m
+    fallback: [gpt-oss:20b]
+    params: {reasoning_effort: none}
+  revision:
+    model: gemma4:26b
+    keep_alive: 10m
+    fallback: [gpt-oss:20b]
+    params: {reasoning_effort: none}
+  # --- informes: gpt-oss:20b low ---
   informe:
     model: gpt-oss:20b
     keep_alive: 10m
     fallback: [qwen3.5:4b-mlx]
-  codigo:
-    model: gpt-oss:20b
-    keep_alive: 10m
-  autocompletar:
-    model: qwen2.5-coder:1.5b-base
+    params: {reasoning_effort: low}
+
+  # --- especializados pequeños ---
+  autocompletar:   # FIM: 7b 88 % en 0,96 s; 1,5b 74 % en 0,33 s
+    model: qwen2.5-coder:7b-base
+    fallback: [qwen2.5-coder:1.5b-base]
     kind: completions
-    keep_alive: 30m
-  vision:
-    model: qwen3.5:4b-mlx
     keep_alive: 30m
   ocr:
     model: glm-ocr
@@ -65,5 +101,6 @@ aliases:
   traducir:
     model: translategemma:4b
     keep_alive: 30m
+
   auto:
     route: auto

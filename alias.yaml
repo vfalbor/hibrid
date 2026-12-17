@@ -26,22 +26,22 @@ aliases:
   menu:
     model: gemma4:26b
     keep_alive: 10m
-    fallback: [qwen3.5:4b]
+    fallback: [qwen3.5:4b-mlx]
   extraer:
-    model: qwen3.5:4b
+    model: qwen3.5:4b-mlx
     keep_alive: 30m
     params: {temperature: 0}
   clasificar:
-    model: qwen3.5:4b
+    model: qwen3.5:4b-mlx
     keep_alive: 30m
     params: {temperature: 0}
   resumir:
-    model: qwen3.5:4b
+    model: qwen3.5:4b-mlx
     keep_alive: 30m
   informe:
     model: gpt-oss:20b
     keep_alive: 10m
-    fallback: [qwen3.5:4b]
+    fallback: [qwen3.5:4b-mlx]
   codigo:
     model: gpt-oss:20b
     keep_alive: 10m
@@ -50,7 +50,7 @@ aliases:
     kind: completions
     keep_alive: 30m
   vision:
-    model: qwen3.5:4b
+    model: qwen3.5:4b-mlx
     keep_alive: 30m
   ocr:
     model: glm-ocr

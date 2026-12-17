@@ -298,12 +298,19 @@ async def _proxy(alias: aliases_mod.Alias, body: dict, kind: str):
                 and not body.get("stream")):
             return await _classic_chat(body, note=f"alias {alias.name}: {e} → auto")
         db.log_alias(alias.name, e.model, latency_s=0.0, kind="alias_error")
+        eh = {"X-Hibrid-Alias": alias.name}
+        if e.retry_after:
+            eh["Retry-After"] = str(e.retry_after)
+        if e.fetching:
+            eh["X-Hibrid-Trayendo"] = ",".join(e.fetching)
         return JSONResponse(status_code=e.status if e.status >= 400 else 502,
                             content=e.body if isinstance(e.body, dict) else {"error": e.body},
-                            headers={"X-Hibrid-Alias": alias.name})
+                            headers=eh)
     headers = {"X-Hibrid-Alias": alias.name, "X-Hibrid-Model": res.model}
     if len(res.attempts) > 1:
         headers["X-Hibrid-Fallback"] = ",".join(res.attempts)
+    if res.fetching:
+        headers["X-Hibrid-Trayendo"] = ",".join(res.fetching)
     if res.stream is not None:
         db.log_alias(alias.name, res.model, latency_s=res.latency_s)
         return StreamingResponse(res.stream, media_type="text/event-stream",

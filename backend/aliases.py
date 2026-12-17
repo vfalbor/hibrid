@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,7 @@ class Alias:
     fallback: list[str] = field(default_factory=list)
     params: dict = field(default_factory=dict)
     route: str = "passthrough"          # passthrough | auto
+    espera: Optional[float] = None      # s que se espera al modelo principal si hay que traerlo
 
     @property
     def is_auto(self) -> bool:
@@ -44,7 +46,7 @@ class Alias:
     def to_dict(self) -> dict:
         return {"alias": self.name, "model": self.model, "kind": self.kind,
                 "keep_alive": self.keep_alive, "fallback": self.fallback,
-                "params": self.params, "route": self.route}
+                "params": self.params, "route": self.route, "espera": self.espera}
 
 
 @dataclass
@@ -83,7 +85,8 @@ def load(path: Optional[str] = None) -> AliasTable:
         a = Alias(name=str(name).lower(), model=spec.get("model"), kind=kind,
                   keep_alive=spec.get("keep_alive", default_ka),
                   fallback=[str(x) for x in fb], params=dict(spec.get("params") or {}),
-                  route=route)
+                  route=route,
+                  espera=float(spec["espera"]) if spec.get("espera") is not None else None)
         if a.route != AUTO and not a.model:
             raise ValueError(f"alias {name}: falta 'model'")
         table.aliases[a.name] = a
@@ -94,12 +97,132 @@ def load(path: Optional[str] = None) -> AliasTable:
 # Passthrough a Ollama
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Almacén de modelos (NAS / registro -> disco): `modelos.sh asegurar`
+# ---------------------------------------------------------------------------
+# Si Ollama responde 404 al modelo PRINCIPAL de un alias (no está en disco), hibrid lanza en
+# SEGUNDO PLANO `HIBRID_ASEGURAR_CMD <modelo>` (en el Mac: modelos.sh asegurar, que lo trae de la
+# fuente más rápida y aplica la política de disco). Traer un pesado tarda 9-17 min (NAS) u horas
+# (registro), más de lo que espera una app, así que:
+#   - con respaldo: se espera `espera` s (alias.yaml, o `hibrid.espera` en la petición; 0 por
+#     defecto) y se responde con el respaldo; la cabecera X-Hibrid-Trayendo avisa del modelo en
+#     camino. Las siguientes peticiones usan el principal en cuanto esté.
+#   - sin respaldo (o si fallan todos): se espera hasta HIBRID_ASEGURAR_ESPERA s (300: un auxiliar
+#     ≤ 5 GB llega de la NAS en 1-4 min); si no llega, 503 + Retry-After (la descarga sigue).
+# Un respaldo ausente (404) se salta SIN traerlo: traerlo echaría del disco al pesado actual por
+# una petición que ya tiene servicio. Si `asegurar` falla, no se reintenta durante
+# HIBRID_ASEGURAR_REINTENTO s. Sin orden configurada el comportamiento no cambia.
+# (HIBRID_TRAER_CMD, nombre anterior, se sigue aceptando.)
+_ensure_tasks: dict[str, asyncio.Task] = {}
+_ensure_failed: dict[str, float] = {}
+
+
+def _ensure_cmd() -> str:
+    return (os.getenv("HIBRID_ASEGURAR_CMD") or os.getenv("HIBRID_TRAER_CMD") or "").strip()
+
+
+def _envf(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
+async def _run_ensure(cmd: str, model: str) -> bool:
+    timeout = _envf("HIBRID_TRAER_TIMEOUT", 14400)
+    t0 = time.perf_counter()
+    ok = False
+    try:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *shlex.split(cmd), model, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            print(f"[hibrid] asegurar {model}: no se pudo ejecutar ({e})")
+            return False
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            print(f"[hibrid] asegurar {model}: sin terminar tras {timeout:.0f} s; se cancela")
+            return False
+        tail = (err or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+        print(f"[hibrid] asegurar {model}: código {proc.returncode} en "
+              f"{time.perf_counter() - t0:.1f} s {tail[0]}")
+        ok = proc.returncode == 0
+        return ok
+    finally:
+        if ok:
+            _ensure_failed.pop(model, None)
+        else:
+            _ensure_failed[model] = time.monotonic()
+
+
+def ensure_model(model: str) -> Optional[asyncio.Task]:
+    """Lanza (o reutiliza, si ya está en marcha) `asegurar <model>` en segundo plano.
+    None si no hay orden configurada o si falló hace menos de HIBRID_ASEGURAR_REINTENTO s."""
+    cmd = _ensure_cmd()
+    if not cmd or not model:
+        return None
+    loop = asyncio.get_running_loop()
+    t = _ensure_tasks.get(model)
+    if t is not None and not t.done() and t.get_loop() is loop:
+        return t
+    failed = _ensure_failed.get(model)
+    if failed is not None and time.monotonic() - failed < _envf("HIBRID_ASEGURAR_REINTENTO", 60):
+        return None
+    t = loop.create_task(_run_ensure(cmd, model))
+    _ensure_tasks[model] = t
+    return t
+
+
+def ensuring() -> list[str]:
+    """Modelos que se están trayendo ahora mismo."""
+    return sorted(m for m, t in _ensure_tasks.items() if not t.done())
+
+
+async def wait_ensure(task: Optional[asyncio.Task], seconds: float) -> Optional[bool]:
+    """True/False si `task` terminó (bien/mal) en `seconds` s; None si sigue en marcha.
+    La tarea no se cancela al agotar la espera (shield): sigue trayendo el modelo."""
+    if task is None:
+        return False
+    if not task.done():
+        if seconds <= 0:
+            return None
+        try:
+            await asyncio.wait_for(asyncio.shield(task), seconds)
+        except asyncio.TimeoutError:
+            return None
+    try:
+        return bool(task.result())
+    except Exception:
+        return False
+
+
+async def fetch_model(model: str) -> bool:
+    """Trae `model` y espera a que termine (sin límite propio, salvo HIBRID_TRAER_TIMEOUT)."""
+    return bool(await wait_ensure(ensure_model(model), float("inf")))
+
+
+def _espera(alias: "Alias", body: dict) -> float:
+    h = body.get("hibrid")
+    if isinstance(h, dict) and h.get("espera") is not None:
+        try:
+            return max(0.0, float(h["espera"]))
+        except (TypeError, ValueError):
+            pass
+    return alias.espera if alias.espera is not None else 0.0
+
+
 class UpstreamError(Exception):
     def __init__(self, status: int, body: Any, model: str):
         super().__init__(f"{model}: HTTP {status}")
         self.status = status
         self.body = body
         self.model = model
+        self.retry_after: Optional[int] = None
+        self.fetching: list[str] = []
 
 
 def build_body(alias: Alias, body: dict, model: str) -> dict:
@@ -153,6 +276,7 @@ class ProxyResult:
     stream: Optional[AsyncIterator[bytes]] = None
     attempts: list[str] = field(default_factory=list)
     latency_s: float = 0.0
+    fetching: list[str] = field(default_factory=list)   # modelos trayéndose (X-Hibrid-Trayendo)
 
     @property
     def usage(self) -> dict:
@@ -169,7 +293,50 @@ async def forward(table: AliasTable, alias: Alias, body: dict, kind: str,
     attempts: list[str] = []
     last: Optional[UpstreamError] = None
     t0 = time.perf_counter()
-    for model in candidates(alias):
+    queue = candidates(alias)
+    primary = alias.model
+    pending: Optional[asyncio.Task] = None      # `asegurar` del principal en curso
+    retried = False                             # el principal se reintenta como mucho una vez
+    espera = _espera(alias, body)
+    sin_respaldo = max(espera, _envf("HIBRID_ASEGURAR_ESPERA", 300))
+
+    async def _cold(status: int, model: str) -> bool:
+        """404 del principal = no está en disco: asegurarlo; True si hay que reintentarlo ya."""
+        nonlocal pending, retried
+        if status != 404 or model != primary or retried:
+            return False
+        pending = pending or ensure_model(model)
+        if pending is None:
+            return False
+        if await wait_ensure(pending, espera if queue else sin_respaldo):
+            retried = True
+            queue.insert(0, model)
+            return True
+        return False
+
+    def _fetching() -> list[str]:
+        return [primary] if pending is not None and not pending.done() else []
+
+    while True:
+        if not queue:
+            # sin candidatos: si el principal se está trayendo, se le espera un poco más
+            if pending is None or retried:
+                break
+            ok = await wait_ensure(pending, sin_respaldo)
+            if ok:
+                retried = True
+                queue.append(primary)
+                continue
+            if ok is None:
+                err = UpstreamError(503, {"error": {
+                    "message": (f"el modelo {primary} se está trayendo al disco (puede tardar "
+                                f"varios minutos); reintenta más tarde"),
+                    "type": "model_fetching", "model": primary}}, primary)
+                err.retry_after = 60
+                err.fetching = [primary]
+                raise err
+            break
+        model = queue.pop(0)
         attempts.append(model)
         payload = build_body(alias, body, model)
         client = httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=5.0))
@@ -182,7 +349,7 @@ async def forward(table: AliasTable, alias: Alias, body: dict, kind: str,
                     raw = await resp.aread()
                     await resp.aclose()
                     last = UpstreamError(resp.status_code, _safe_json(raw), model)
-                    if _retryable(resp.status_code):
+                    if await _cold(resp.status_code, model) or _retryable(resp.status_code):
                         continue
                     raise last
 
@@ -197,18 +364,19 @@ async def forward(table: AliasTable, alias: Alias, body: dict, kind: str,
 
                 handed_off = True
                 return ProxyResult(model=model, status=resp.status_code, stream=_iter(),
-                                   attempts=attempts,
+                                   attempts=attempts, fetching=_fetching(),
                                    latency_s=time.perf_counter() - t0)
             resp = await client.post(url, json=payload)
             if resp.status_code >= 400:
                 last = UpstreamError(resp.status_code, _safe_json(resp.content), model)
-                if _retryable(resp.status_code):
+                if await _cold(resp.status_code, model) or _retryable(resp.status_code):
                     continue
                 raise last
             data = resp.json()
             asyncio.create_task(refresh_keep_alive(table.ollama, alias, model))
             return ProxyResult(model=model, status=resp.status_code, json=data,
-                               attempts=attempts, latency_s=time.perf_counter() - t0)
+                               attempts=attempts, fetching=_fetching(),
+                               latency_s=time.perf_counter() - t0)
         except httpx.HTTPError as e:            # conexión rechazada, timeout...
             last = UpstreamError(502, {"error": {"message": f"ollama: {e!r}"}}, model)
             continue

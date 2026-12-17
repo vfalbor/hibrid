@@ -138,7 +138,14 @@ async def build_node_profile(use_cache: bool = True, benchmark: bool = True) -> 
             pool = ok or list(np.tok_s)
             np.local_default = max(pool, key=_estimate_params_b)
 
-    if use_cache:
+    # Modelo local por defecto fijado a mano (p.ej. sin benchmark para no cargar
+    # modelos grandes al arrancar): HIBRID_LOCAL_DEFAULT=qwen3.5:4b
+    forced = os.getenv("HIBRID_LOCAL_DEFAULT")
+    if forced and (forced in models or not models):
+        np.local_default = forced
+
+    # Sin runtime local no se cachea: así el siguiente arranque lo vuelve a buscar.
+    if use_cache and endpoint:
         try:
             with open(settings.cache_path, "w") as f:
                 json.dump(np.to_dict(), f, indent=2, ensure_ascii=False)

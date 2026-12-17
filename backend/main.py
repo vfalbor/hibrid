@@ -83,7 +83,8 @@ async def node_info():
 
 @app.post("/v1/node/refresh")
 async def node_refresh():
-    STATE["node"] = await build_node_profile(use_cache=False, benchmark=True)
+    bench = os.getenv("HIBRID_BENCHMARK", "true").lower() == "true"
+    STATE["node"] = await build_node_profile(use_cache=False, benchmark=bench)
     return STATE["node"].to_dict()
 
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,6 +95,46 @@ def load(path: Optional[str] = None) -> AliasTable:
 # Passthrough a Ollama
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Almacén de modelos (NAS -> caché local en disco)
+# ---------------------------------------------------------------------------
+# Si Ollama responde 404 (modelo no descargado), se ejecuta `HIBRID_TRAER_CMD <modelo>`
+# (en el Mac: ~/Servidor/sistema/scripts/modelos.sh traer) y se reintenta UNA vez ese
+# mismo modelo. Si la orden falla o tarda más de HIBRID_TRAER_TIMEOUT s se sigue con los
+# respaldos como antes. Sin HIBRID_TRAER_CMD el comportamiento no cambia.
+_fetch_locks: dict[str, asyncio.Lock] = {}
+
+
+async def fetch_model(model: str) -> bool:
+    """Trae `model` a la caché local de Ollama. True si la orden terminó con código 0.
+    Peticiones simultáneas del mismo modelo esperan a una sola ejecución."""
+    cmd = os.getenv("HIBRID_TRAER_CMD", "").strip()
+    if not cmd or not model:
+        return False
+    timeout = float(os.getenv("HIBRID_TRAER_TIMEOUT", "1800"))
+    lock = _fetch_locks.setdefault(model, asyncio.Lock())
+    async with lock:
+        t0 = time.perf_counter()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *shlex.split(cmd), model, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            print(f"[hibrid] traer {model}: no se pudo ejecutar ({e})")
+            return False
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            print(f"[hibrid] traer {model}: sin terminar tras {timeout:.0f} s; se cancela")
+            return False
+        dt = time.perf_counter() - t0
+        tail = (err or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+        print(f"[hibrid] traer {model}: código {proc.returncode} en {dt:.1f} s {tail[0]}")
+        return proc.returncode == 0
+
+
 class UpstreamError(Exception):
     def __init__(self, status: int, body: Any, model: str):
         super().__init__(f"{model}: HTTP {status}")
@@ -169,7 +210,21 @@ async def forward(table: AliasTable, alias: Alias, body: dict, kind: str,
     attempts: list[str] = []
     last: Optional[UpstreamError] = None
     t0 = time.perf_counter()
-    for model in candidates(alias):
+    queue = candidates(alias)
+    fetched: set[str] = set()                   # modelos ya traídos del almacén (1 vez)
+
+    async def _cold(status: int, model: str) -> bool:
+        """404 = no está en la caché local: traerlo y reintentar ese mismo modelo."""
+        if status != 404 or model in fetched:
+            return False
+        fetched.add(model)
+        if await fetch_model(model):
+            queue.insert(0, model)
+            return True
+        return False
+
+    while queue:
+        model = queue.pop(0)
         attempts.append(model)
         payload = build_body(alias, body, model)
         client = httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=5.0))
@@ -182,7 +237,7 @@ async def forward(table: AliasTable, alias: Alias, body: dict, kind: str,
                     raw = await resp.aread()
                     await resp.aclose()
                     last = UpstreamError(resp.status_code, _safe_json(raw), model)
-                    if _retryable(resp.status_code):
+                    if await _cold(resp.status_code, model) or _retryable(resp.status_code):
                         continue
                     raise last
 
@@ -202,7 +257,7 @@ async def forward(table: AliasTable, alias: Alias, body: dict, kind: str,
             resp = await client.post(url, json=payload)
             if resp.status_code >= 400:
                 last = UpstreamError(resp.status_code, _safe_json(resp.content), model)
-                if _retryable(resp.status_code):
+                if await _cold(resp.status_code, model) or _retryable(resp.status_code):
                     continue
                 raise last
             data = resp.json()

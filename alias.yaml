@@ -27,17 +27,20 @@ aliases:
     model: gemma4:26b
     keep_alive: 10m
     fallback: [qwen3.5:4b-mlx]
+  # reasoning_effort: none desactiva el "pensamiento" de qwen3.5 (medido en el Mac:
+  # clasificar baja de ~1000 a ~20 tokens y acierta más). El cliente puede pedir otro.
   extraer:
     model: qwen3.5:4b-mlx
     keep_alive: 30m
-    params: {temperature: 0}
+    params: {temperature: 0, reasoning_effort: none}
   clasificar:
     model: qwen3.5:4b-mlx
     keep_alive: 30m
-    params: {temperature: 0}
+    params: {temperature: 0, reasoning_effort: none}
   resumir:
     model: qwen3.5:4b-mlx
     keep_alive: 30m
+    params: {reasoning_effort: none}
   informe:
     model: gpt-oss:20b
     keep_alive: 10m
